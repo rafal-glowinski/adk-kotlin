@@ -94,6 +94,13 @@ internal class DropCounter {
   private fun counter(reason: String): LongAdder = counts.computeIfAbsent(reason) { LongAdder() }
 }
 
+/** A queued analytics row, either already materialized or built asynchronously on the writer. */
+internal sealed interface PendingRow {
+  data class Ready(val row: Map<String, Any?>) : PendingRow
+
+  class Deferred(val build: suspend () -> Map<String, Any?>) : PendingRow
+}
+
 /**
  * Queues rows and writes them in batches, retrying failed ones, from one background coroutine in
  * [context], which must allow the blocking calls that [prepare] and [writer] make.
@@ -118,7 +125,7 @@ internal class BatchProcessor(
 
   private val lock = Any()
   // Guarded by lock.
-  private val queue = ArrayDeque<Map<String, Any?>>()
+  private val queue = ArrayDeque<PendingRow>()
   private var accepted = 0L
   // Why rows are refused once the processor stops taking them.
   private var refusal: String? = null
@@ -153,6 +160,18 @@ internal class BatchProcessor(
    * the slots kept for such rows.
    */
   fun append(row: Map<String, Any?>, isTerminal: Boolean) {
+    appendPending(PendingRow.Ready(row), isTerminal)
+  }
+
+  /**
+   * Queues a row whose assembly (such as GCS multimodal offloading) runs asynchronously on the
+   * background writer, so agent callbacks never wait for it.
+   */
+  fun appendDeferred(isTerminal: Boolean, build: suspend () -> Map<String, Any?>) {
+    appendPending(PendingRow.Deferred(build), isTerminal)
+  }
+
+  private fun appendPending(entry: PendingRow, isTerminal: Boolean) {
     val dropReason =
       synchronized(lock) {
         val capacity = if (isTerminal) queueMaxSize else queueMaxSize - reservedSlots
@@ -160,7 +179,7 @@ internal class BatchProcessor(
           refusal != null -> refusal
           queue.size >= capacity -> QUEUE_FULL
           else -> {
-            queue.addLast(row)
+            queue.addLast(entry)
             accepted++
             null
           }
@@ -236,13 +255,47 @@ internal class BatchProcessor(
       // A shutdown that gave up on the batch meanwhile has counted it, so it is not written.
       if (synchronized(lock) { abandoned }) return
       if (isReady) {
-        writeWithRetry(batch)
+        val resolved = resolveBatch(batch)
+        if (synchronized(lock) { abandoned }) return
+        if (resolved.isNotEmpty()) {
+          writeWithRetry(resolved, totalBatchSize = batch.size)
+        } else {
+          finish(batch.size)
+        }
       } else {
         logger.debug { "Dropped ${batch.size} BigQuery analytics row(s): setup is unavailable." }
         settle(batch.size, mapOf(SETUP_UNAVAILABLE to batch.size))
         finish(batch.size)
       }
     }
+  }
+
+  private suspend fun resolveBatch(batch: List<PendingRow>): List<Map<String, Any?>> {
+    val resolved = ArrayList<Map<String, Any?>>(batch.size)
+    for (entry in batch) {
+      when (entry) {
+        is PendingRow.Ready -> resolved.add(entry.row)
+        is PendingRow.Deferred -> {
+          val row =
+            try {
+              entry.build()
+            } catch (e: CancellationException) {
+              currentCoroutineContext().ensureActive()
+              logger.error { "Building a deferred BigQuery analytics row was cancelled." }
+              settle(1, mapOf(UNEXPECTED_ERROR to 1))
+              null
+            } catch (e: Exception) {
+              logger.error {
+                "Failed to build deferred BigQuery analytics row: ${e::class.simpleName}"
+              }
+              settle(1, mapOf(UNEXPECTED_ERROR to 1))
+              null
+            }
+          if (row != null) resolved.add(row)
+        }
+      }
+    }
+    return resolved
   }
 
   // Runs [prepare], whose failure leaves the batch that waits for it unwritten.
@@ -260,7 +313,7 @@ internal class BatchProcessor(
     }
 
   // Waits for a full batch, a flush, shutdown, or the flush interval after the first row.
-  private suspend fun nextBatch(): List<Map<String, Any?>>? {
+  private suspend fun nextBatch(): List<PendingRow>? {
     if (withTimeoutOrNull(idleTimeout) { awaitRows() } == null) {
       writer.release()
       awaitRows()
@@ -279,7 +332,10 @@ internal class BatchProcessor(
     flushWaiters.get() > 0 || synchronized(lock) { queue.size >= batchSize || refusal != null }
 
   // Writes [batch], trying again the rows that a transient failure leaves, and counts its drops.
-  private suspend fun writeWithRetry(batch: List<Map<String, Any?>>) {
+  private suspend fun writeWithRetry(
+    batch: List<Map<String, Any?>>,
+    totalBatchSize: Int = batch.size,
+  ) {
     var pending = batch
     var backoff = retryConfig.initialDelay.toKotlinDuration()
     var attempt = 1
@@ -326,7 +382,7 @@ internal class BatchProcessor(
       backoff *= retryConfig.multiplier
       attempt++
     }
-    finish(batch.size)
+    finish(totalBatchSize)
   }
 
   // Counts the rows an attempt [dropped] among the [count] it settled of the batch being written.

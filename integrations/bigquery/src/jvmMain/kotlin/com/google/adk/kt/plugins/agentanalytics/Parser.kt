@@ -42,6 +42,11 @@ import java.time.ZoneOffset
 import java.util.HexFormat
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * Builds a row's `content` and `content_parts` values, with credentials redacted and each string
@@ -75,7 +80,11 @@ internal class Parser(
   )
 
   /** Where one parse uploads parts: objects named [prefix], then the content and part ordinals. */
-  private class Upload(val offloader: ContentOffloader, val prefix: String) {
+  private class Upload(
+    val offloader: ContentOffloader,
+    val prefix: String,
+    val semaphore: Semaphore = Semaphore(MAX_CONCURRENT_UPLOADS),
+  ) {
     fun path(contentOrdinal: Int, partIndex: Int, extension: String): String =
       "${prefix}_c${contentOrdinal}_p$partIndex$extension"
   }
@@ -97,8 +106,27 @@ internal class Parser(
       val contentParts = mapper.createArrayNode()
       var isTruncated = false
 
+      val sysInstruction = content.config.systemInstruction
+      val (parsedMessages, parsedSystem) =
+        if (upload != null && (content.contents.size > 1 || sysInstruction != null)) {
+          coroutineScope {
+            val contentJobs =
+              content.contents.mapIndexed { ordinal, c ->
+                async { parseContentObject(c, upload, ordinal) }
+              }
+            val sysJob =
+              sysInstruction?.let {
+                async { parseContentObject(it, upload, content.contents.size) }
+              }
+            contentJobs.awaitAll() to sysJob?.await()
+          }
+        } else {
+          content.contents.mapIndexed { ordinal, c -> parseContentObject(c, upload, ordinal) } to
+            sysInstruction?.let { parseContentObject(it, upload, content.contents.size) }
+        }
+
       for ((ordinal, c) in content.contents.withIndex()) {
-        val res = parseContentObject(c, upload, ordinal)
+        val res = parsedMessages[ordinal]
         isTruncated = isTruncated || res.isTruncated
         contentParts.addAll(res.parts)
         val message = mapper.createObjectNode()
@@ -109,12 +137,10 @@ internal class Parser(
       if (messages.size() > 0) {
         jsonPayload.set<JsonNode>("prompt", messages)
       }
-      val sysInstruction = content.config.systemInstruction
-      if (sysInstruction != null) {
-        val res = parseContentObject(sysInstruction, upload, content.contents.size)
-        isTruncated = isTruncated || res.isTruncated
-        contentParts.addAll(res.parts)
-        jsonPayload.put("system_prompt", res.summary)
+      if (parsedSystem != null) {
+        isTruncated = isTruncated || parsedSystem.isTruncated
+        contentParts.addAll(parsedSystem.parts)
+        jsonPayload.put("system_prompt", parsedSystem.summary)
       }
       return ParsedContent(contentParts.toList(), jsonPayload, isTruncated)
     }
@@ -217,12 +243,22 @@ internal class Parser(
         else -> emptyList()
       }
 
+    val processedParts =
+      if (upload != null && parts.size > 1) {
+        coroutineScope {
+          parts.mapIndexed { index, part ->
+            async { processPart(part, index, upload, contentOrdinal) }
+          }.awaitAll()
+        }
+      } else {
+        parts.mapIndexed { index, part -> processPart(part, index, upload, contentOrdinal) }
+      }
+
     val contentParts = mapper.createArrayNode()
     val summaries = mutableListOf<String>()
     var isTruncated = false
 
-    for ((index, part) in parts.withIndex()) {
-      val res = processPart(part, index, upload, contentOrdinal)
+    for (res in processedParts) {
       contentParts.add(res.node)
       isTruncated = isTruncated || res.isTruncated
       res.summary?.let { summaries.add(it) }
@@ -380,7 +416,7 @@ internal class Parser(
   ): Boolean {
     val uri =
       try {
-        upload.offloader.uploadContent(data, mimeType, path)
+        upload.semaphore.withPermit { upload.offloader.uploadContent(data, mimeType, path) }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -599,6 +635,7 @@ internal class Parser(
     // Text longer than this many UTF-8 bytes is uploaded to Cloud Storage instead of inline.
     private const val INLINE_TEXT_LIMIT_BYTES = 32 * 1024
     private const val MAX_OFFLOADED_PREVIEW_BYTES = 200
+    private const val MAX_CONCURRENT_UPLOADS = 4
 
     // A hierarchical-namespace bucket caps a folder path, trailing slash included, at 512 bytes.
     private const val MAX_FOLDER_PATH_BYTES = 512

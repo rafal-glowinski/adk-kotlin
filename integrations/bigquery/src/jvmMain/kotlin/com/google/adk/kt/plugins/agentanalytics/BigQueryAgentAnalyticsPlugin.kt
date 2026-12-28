@@ -42,6 +42,7 @@ import com.google.adk.kt.tools.ToolContext
 import com.google.adk.kt.tools.mcp.McpTool
 import com.google.adk.kt.types.Content
 import com.google.adk.kt.types.FunctionDeclaration
+import com.google.adk.kt.types.Part
 import com.google.adk.kt.types.UsageMetadata
 import com.google.auth.Credentials
 import com.google.cloud.bigquery.BigQuery
@@ -692,8 +693,8 @@ internal constructor(
   }
 
   // The first row after a close starts a new pipeline.
-  private fun getOrStartProcessor(): BatchProcessor =
-    synchronized(pipelineLock) { (pipeline ?: startPipeline().also { pipeline = it }).processor }
+  private fun getOrStartPipeline(): Pipeline =
+    synchronized(pipelineLock) { pipeline ?: startPipeline().also { pipeline = it } }
 
   private fun startPipeline(): Pipeline {
     // Rows are written as the same identity that creates the table.
@@ -717,7 +718,10 @@ internal constructor(
       logger.debug { "JVM is shutting down; rows logged now are written only if close runs." }
     }
     openPlugins.add(this)
-    return Pipeline(processor, writer, views)
+    // Lazy so createOffloader is only invoked when an offloadable part is actually parsed;
+    // per-pipeline so close() clears the deduplication cache cleanly.
+    val pipelineOffloader = lazy { offloader?.let(::DeduplicatingContentOffloader) }
+    return Pipeline(processor, writer, views, pipelineOffloader)
   }
 
   // Returns the view creation of a pipeline, which starts it once the table is ready.
@@ -844,31 +848,35 @@ internal constructor(
     val currentSpans = traceManager.getCurrentSpanAndParent(invocationContext)
     val traceId = traceManager.getTraceId(invocationContext)
     val spanId = eventData.spanIdOverride ?: currentSpans.spanId
+    val parentSpanId = eventData.parentSpanIdOverride ?: currentSpans.parentSpanId
     val latencyMap = extractLatency(eventData)
     val attributes = smartTruncate(getAttributes(eventData, invocationContext), maxContentLength)
-    val parsed =
-      if (isContentPreformatted && formattedContent === content) {
-        Parser.ParsedContent(emptyList(), mapper.valueToTree(formattedContent), isTruncated = false)
-      } else {
-        parser.parse(formattedContent, traceId, spanId.orEmpty(), offloader)
-      }
+    val timestamp = Instant.now()
+    val eventId = UUID.randomUUID().toString().replace("-", "")
+    val agentName = invocationContext.agent.name
+    val sessionId = invocationContext.session.key.id
+    val invocationId = invocationContext.invocationId
+    val userId = invocationContext.session.key.userId
+    val status = eventData.status ?: STATUS_OK
+    val latencyJson = if (latencyMap != null) mapper.writeValueAsString(latencyMap) else null
+    val attributesJson = mapper.writeValueAsString(attributes.node)
 
-    val row =
-      mapOf<String, Any?>(
-        "timestamp" to Instant.now(),
-        "event_id" to UUID.randomUUID().toString().replace("-", ""),
+    fun assembleRow(parsed: Parser.ParsedContent): Map<String, Any?> =
+      mapOf(
+        "timestamp" to timestamp,
+        "event_id" to eventId,
         "event_type" to eventType,
-        "agent" to invocationContext.agent.name,
-        "session_id" to invocationContext.session.key.id,
-        "invocation_id" to invocationContext.invocationId,
-        "user_id" to invocationContext.session.key.userId,
+        "agent" to agentName,
+        "session_id" to sessionId,
+        "invocation_id" to invocationId,
+        "user_id" to userId,
         "trace_id" to traceId,
         "span_id" to spanId,
-        "parent_span_id" to (eventData.parentSpanIdOverride ?: currentSpans.parentSpanId),
-        "status" to (eventData.status ?: STATUS_OK),
+        "parent_span_id" to parentSpanId,
+        "status" to status,
         "error_message" to loggedError?.text,
-        "latency_ms" to if (latencyMap != null) mapper.writeValueAsString(latencyMap) else null,
-        "attributes" to mapper.writeValueAsString(attributes.node),
+        "latency_ms" to latencyJson,
+        "attributes" to attributesJson,
         "content_parts" to
           if (config.logMultiModalContent) {
             parsed.parts.mapNotNull { JsonFormatter.toKotlinObject(it) }
@@ -883,7 +891,36 @@ internal constructor(
             attributes.isTruncated),
       )
 
-    getOrStartProcessor().append(row, isTerminal = eventType in TERMINAL_EVENT_TYPES)
+    val isTerminal = eventType in TERMINAL_EVENT_TYPES
+    val activePipeline = getOrStartPipeline()
+    val preformatted = isContentPreformatted && formattedContent === content
+    val mayOffload =
+      !preformatted &&
+        config.gcsBucketName != null &&
+        config.logMultiModalContent &&
+        (formattedContent is LlmRequest || formattedContent is Content || formattedContent is Part)
+
+    if (mayOffload) {
+      // Defer GCS multimodal parsing/uploads to the background writer so callbacks like
+      // beforeModel() and onUserMessage() never wait on GCS HTTP round-trips.
+      activePipeline.processor.appendDeferred(isTerminal = isTerminal) {
+        val parsed =
+          parser.parse(formattedContent, traceId, spanId.orEmpty(), activePipeline.offloader.value)
+        assembleRow(parsed)
+      }
+    } else {
+      val parsed =
+        if (preformatted) {
+          Parser.ParsedContent(
+            emptyList(),
+            mapper.valueToTree(formattedContent),
+            isTruncated = false,
+          )
+        } else {
+          parser.parse(formattedContent, traceId, spanId.orEmpty(), offloader = null)
+        }
+      activePipeline.processor.append(assembleRow(parsed), isTerminal = isTerminal)
+    }
   }
 
   // Whether the table is ready for rows; once it is, the views start, and no row waits for them.
@@ -1189,7 +1226,12 @@ internal constructor(
   }
 
   // [views] creates the analytics views, once the table is ready; null if none are wanted.
-  private class Pipeline(val processor: BatchProcessor, val writer: RowWriter, val views: Job?)
+  private class Pipeline(
+    val processor: BatchProcessor,
+    val writer: RowWriter,
+    val views: Job?,
+    val offloader: Lazy<ContentOffloader?>,
+  )
 
   /**
    * Fluent builder for [BigQueryAgentAnalyticsPlugin], provided primarily for Java callers. Any

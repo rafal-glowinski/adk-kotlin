@@ -28,6 +28,7 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Locale
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runInterruptible
 
 /** Stores content that is too large or too binary to log inline, so that a row can reference it. */
@@ -38,6 +39,55 @@ internal interface ContentOffloader {
    */
   @Suppress("KotlinArray")
   suspend fun uploadContent(data: ByteArray, contentType: String, path: String): String
+}
+
+/**
+ * Wraps a [ContentOffloader] with a bounded, single-flight LRU cache keyed by content type and
+ * SHA-256 digest so identical blobs replayed across turns are uploaded once.
+ */
+internal class DeduplicatingContentOffloader(
+  private val delegate: ContentOffloader,
+  private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+) : ContentOffloader {
+  private data class CacheKey(val contentType: String, val sha256Hex: String)
+
+  private val lock = Any()
+  private val cache =
+    object : LinkedHashMap<CacheKey, CompletableDeferred<String>>(16, 0.75f, true) {
+      override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<CacheKey, CompletableDeferred<String>>
+      ): Boolean = size > maxEntries
+    }
+
+  @Suppress("KotlinArray")
+  override suspend fun uploadContent(data: ByteArray, contentType: String, path: String): String {
+    val key = CacheKey(contentType, sha256Hex(data))
+    var isOwner = false
+    val deferred =
+      synchronized(lock) {
+        cache[key]
+          ?: CompletableDeferred<String>().also {
+            cache[key] = it
+            isOwner = true
+          }
+      }
+    if (!isOwner) return deferred.await()
+    return try {
+      val uri = delegate.uploadContent(data, contentType, path)
+      deferred.complete(uri)
+      uri
+    } catch (t: Throwable) {
+      synchronized(lock) {
+        if (cache[key] === deferred) cache.remove(key)
+      }
+      deferred.completeExceptionally(t)
+      throw t
+    }
+  }
+
+  companion object {
+    const val DEFAULT_MAX_ENTRIES = 1024
+  }
 }
 
 /**
@@ -213,8 +263,12 @@ internal fun truncateUtf8Prefix(value: String, maxBytes: Int): String {
 }
 
 /** Returns the SHA-256 of [value]'s UTF-8 bytes as 64 lowercase hexadecimal characters. */
-internal fun sha256Hex(value: String): String =
-  HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray(UTF_8)))
+internal fun sha256Hex(value: String): String = sha256Hex(value.toByteArray(UTF_8))
+
+/** Returns the SHA-256 of [data] as 64 lowercase hexadecimal characters. */
+@Suppress("KotlinArray")
+internal fun sha256Hex(data: ByteArray): String =
+  HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data))
 
 // An unpaired surrogate is encoded as `?`, which takes one byte.
 private fun utf8Width(codePoint: Int): Int =
